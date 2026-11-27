@@ -394,7 +394,8 @@ const S = {
   level:"pre",
   sheet:null, extra:"",
   deMode:"file", deFiles:[], deText:"",
-  baiMode:"img", baiFiles:[], pastes:[{name:"",text:""}], nameHint:"", withEdits:false,
+  baiMode:"docs", baiFiles:[], pastes:[{name:"",text:""}], nameHint:"", withEdits:false,
+  docUrl:"", docInfo:"",
   students:[], current:null,
   common:null, commonStatus:"idle", commonErr:"",
   busy:"", error:"", pasteTarget:"bai",
@@ -412,7 +413,7 @@ function loadDemo(){
 }
 function resetForNew(){
   S.demo = false; S.sheet = null; S.extra = ""; S.deFiles = []; S.deText = "";
-  S.baiFiles = []; S.pastes = [{name:"",text:""}]; S.nameHint = "";
+  S.baiFiles = []; S.pastes = [{name:"",text:""}]; S.nameHint = ""; S.docInfo = "";
   S.students = []; S.common = null; S.commonStatus = "idle"; S.current = null; S.error = ""; S.view = "input";
 }
 
@@ -628,6 +629,128 @@ async function prepImage(file){
   return {parts, sliced:true};
 }
 
+/* ===================== Lấy bài từ link Google Docs =====================
+   Gọi bản xuất HTML của Docs (docs.google.com cho phép gọi từ trang http/https, KHÔNG cho file://).
+   Docs phải chia sẻ "Bất kỳ ai có đường liên kết". Chữ lấy trực tiếp nên đúng từng ký tự, không cần AI đọc ảnh.
+   Bố cục: ảnh đề ở đầu tài liệu + bảng Tên | Bài. Bình luận giáo viên ([a], [b]…) bị bỏ. */
+function docIdOf(url){
+  const s = String(url || "").trim();
+  const m = s.match(/\/document\/(?:u\/\d+\/)?d\/([\w-]{20,})/);
+  return m ? m[1] : (/^[\w-]{25,}$/.test(s) ? s : null);
+}
+function parseDocHtml(html, withEdits){
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const css = {};
+  for (const st of doc.querySelectorAll("style")) for (const m of st.textContent.matchAll(/\.([\w-]+)\s*\{([^}]*)\}/g)) css[m[1]] = (css[m[1]] || "") + ";" + m[2];
+  const styleOf = el => [...el.classList].map(c => css[c] || "").join(";") + ";" + (el.getAttribute("style") || "");
+  // Chữ màu (không phải đen/xám) = giáo viên chèn thêm; chữ gạch ngang = giáo viên gạch bỏ.
+  const isColored = s => {
+    const m = [...s.matchAll(/(?:^|[;{\s])color\s*:\s*#([0-9a-f]{6})/gi)].pop();
+    if (!m) return false;
+    const [r, g, b] = [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16));
+    return Math.max(r, g, b) - Math.min(r, g, b) > 60;
+  };
+  // Nội dung bình luận/chú thích nằm cuối tài liệu (khối chứa link quay về #cmnt_ref…): bỏ cả khối; rồi bỏ dấu [a] [b] trong bài.
+  doc.querySelectorAll('a[href^="#cmnt_ref"], a[href^="#ftnt_ref"]').forEach(a => (a.closest("div") || a.closest("p") || a).remove());
+  doc.querySelectorAll('a[href^="#cmnt"], a[href^="#ftnt"]').forEach(a => a.remove());
+  const skipNode = (node, stop) => {
+    let strike = false, colored = false, link = false;
+    for (let el = node.parentElement; el && el !== stop.parentElement; el = el.parentElement){
+      const s = styleOf(el);
+      if (/text-decoration[^;]*line-through/.test(s) || el.tagName === "S" || el.tagName === "DEL") strike = true;
+      if (isColored(s)) colored = true;
+      if (el.tagName === "A") link = true;
+    }
+    // Docs tự biến "Festival.We" (thiếu dấu cách) thành link xanh → màu link KHÔNG phải chữ giáo viên chèn.
+    if (link) colored = false;
+    return withEdits ? strike : (colored && !strike);
+  };
+  const blockText = el => {
+    const w = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    let out = "";
+    for (let n = w.nextNode(); n; n = w.nextNode()){
+      if (n.nodeType === 1){ if (n.tagName === "BR") out += "\n"; continue; }   // xuống dòng mềm (Shift+Enter)
+      if (!skipNode(n, el)) out += n.nodeValue;
+    }
+    return out.replace(/ /g, " ").replace(/[ \t]+/g, " ").split("\n").map(s => s.trim()).join("\n").trim();
+  };
+  const cellText = cell => {
+    const blocks = cell.querySelectorAll("p, li, h1, h2, h3, h4, h5, h6");
+    const lines = blocks.length ? [...blocks].map(blockText) : [blockText(cell)];
+    return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  };
+
+  const firstTable = doc.querySelector("table");
+  const images = [...doc.querySelectorAll("img")]
+    .filter(img => !img.closest("table") && (!firstTable || (img.compareDocumentPosition(firstTable) & Node.DOCUMENT_POSITION_FOLLOWING)))
+    .map(img => img.getAttribute("src")).filter(Boolean);
+
+  const students = [], skipped = [];
+  for (const table of doc.querySelectorAll("table")){
+    if (table.parentElement?.closest("table")) continue;
+    [...table.rows].forEach((tr, ri) => {
+      const cells = [...tr.cells];
+      if (!cells.length) return;
+      const name = cells.length > 1 ? cellText(cells[0]).replace(/\s+/g, " ") : "";
+      const text = (cells.length > 1 ? cells.slice(1) : cells).map(cellText).filter(Boolean).join("\n");
+      const n = words(text);
+      if (ri === 0 && n < 15) return;                       // dòng tiêu đề bảng: "Names | Reply emails"
+      if (!name && text && students.length){ students[students.length - 1].text += "\n" + text; return; } // ô tên gộp → nối bài trước
+      if (!n){ if (name) skipped.push(name); return; }
+      students.push({name, text});
+    });
+  }
+  if (!firstTable){                                         // không có bảng: cả tài liệu là 1 bài
+    const text = cellText(doc.body.cloneNode(true));
+    if (words(text)) students.push({name:"", text});
+  }
+  return {students, skipped, images};
+}
+async function fetchDoc(url){
+  const id = docIdOf(url);
+  if (!id) throw {doc:"Link chưa đúng. Hãy dán link Google Docs dạng https://docs.google.com/document/d/…"};
+  const tab = String(url).match(/[?&]tab=(t\.[\w.-]+)/)?.[1];
+  let res;
+  try { res = await fetch(`https://docs.google.com/document/d/${id}/export?format=html${tab ? "&tab=" + tab : ""}`); }
+  catch {
+    throw {doc:location.protocol === "file:"
+      ? "Lấy bài qua link chỉ chạy trên trang online (hinixx.github.io/cham-writing-prepare). Mở trang bằng link đó rồi thử lại."
+      : "Không mở được Docs. Trên Docs bấm Chia sẻ → Quyền truy cập chung → “Bất kỳ ai có đường liên kết” (Người xem), rồi thử lại."};
+  }
+  if (!res.ok) throw {doc:res.status === 404 ? "Không tìm thấy tài liệu. Kiểm tra lại link." : "Không mở được Docs. Trên Docs bấm Chia sẻ → “Bất kỳ ai có đường liên kết” (Người xem), rồi thử lại."};
+  const r = parseDocHtml(await res.text(), S.withEdits);
+  const blobs = [];
+  for (const src of r.images.slice(0, MAX_IMAGES)){ try { blobs.push(await (await fetch(src)).blob()); } catch {} }
+  r.images = blobs.filter(b => /^image\//.test(b.type));
+  return r;
+}
+/* Lấy bài từ Docs → điền vào tab "Dán chữ" (để kiểm tra) + ảnh đề vào ô Đề bài nếu đang trống. */
+async function importDoc(){
+  if (!S.docUrl.trim()){ S.error = "Chưa có link Google Docs."; render(); return false; }
+  S.error = ""; S.busy = "Đang lấy bài từ Google Docs…"; render();
+  try {
+    const r = await fetchDoc(S.docUrl);
+    if (!r.students.length) throw {doc:"Không thấy bài nào trong Docs. Bài cần nằm trong bảng 2 cột Tên | Bài."};
+    S.pastes = r.students.map(st => ({name:st.name, text:st.text}));
+    let deAdded = 0;
+    if (r.images.length && !S.deFiles.length && !S.deText.trim()){
+      r.images.forEach((b, i) => {
+        const name = `Ảnh đề từ Docs ${i + 1}`;
+        S.deFiles.push({file:new File([b], name + ".png", {type:b.type}), kind:"img", url:URL.createObjectURL(b), name});
+      });
+      S.deMode = "file"; deAdded = r.images.length;
+    }
+    S.docInfo = `Đã lấy ${r.students.length} bài từ Google Docs${deAdded ? ` và ${deAdded} ảnh đề` : ""}.`
+      + (r.skipped.length ? ` Bỏ qua (chưa có bài): ${r.skipped.join(", ")}.` : "")
+      + (S.withEdits ? " Đang lấy bản đã sửa." : "");
+    S.baiMode = "paste"; S.busy = ""; render();
+    return true;
+  } catch (e){
+    S.busy = ""; S.error = e?.doc || "Không đọc được Docs. Thử lại sau."; render();
+    return false;
+  }
+}
+
 /* ===================== Prompt cho Claude ===================== */
 function sheetText(sh){
   if (!sh) return "(không có đề)";
@@ -719,6 +842,7 @@ function newCtl(){ const c = new AbortController(); controllers.add(c); return c
 function stopAll(){ controllers.forEach(c => c.abort()); controllers.clear(); }
 
 async function readAll(){
+  if (S.baiMode === "docs" && !(await importDoc())) return;
   if (!aiReady()){ S.error = aiErr({code:"no_key"}); S.showSettings = true; render(); return; }
   const haveDe = S.deMode === "file" ? S.deFiles.length > 0 : S.deText.trim().length > 0;
   const haveBai = S.baiMode === "img" ? S.baiFiles.length > 0 : S.pastes.some(p => p.text.trim());
@@ -1030,6 +1154,10 @@ function dropZone(key){
   ))) : null;
   return h("div", {}, input, zone, thumbs);
 }
+function editsSwitch(hint){
+  return h("label", {class:"switch"}, h("input", {type:"checkbox", id:"with-edits", checked:S.withEdits, onchange:e => { S.withEdits = e.target.checked; }}),
+    h("span", {}, h("b", {text:"Đọc cả phần đã sửa trên Docs"}), h("br"), h("span", {class:"muted", text:hint})));
+}
 function viewInput(){
   const levelPick = h("section", {class:"card", style:"margin-bottom:16px"},
     h("h2", {text:"Level lớp"}),
@@ -1050,17 +1178,27 @@ function viewInput(){
   );
   const baiCard = h("section", {class:"card"},
     h("h2", {text:"Bài làm"}),
-    h("p", {class:"sub", text:"Ảnh chụp Google Docs. Một ảnh có thể có nhiều học sinh; bài dài có thể nối sang ảnh sau."}),
+    h("p", {class:"sub", text:"Link Google Docs, ảnh chụp Docs hoặc dán chữ. Một Docs/ảnh có thể có nhiều học sinh."}),
     h("div", {class:"tabs"},
+      h("button", {class:S.baiMode === "docs" ? "on" : "", onclick:() => { S.baiMode = "docs"; render(); }}, "Link Docs"),
       h("button", {class:S.baiMode === "img" ? "on" : "", onclick:() => { S.baiMode = "img"; render(); }}, "Tải ảnh"),
       h("button", {class:S.baiMode === "paste" ? "on" : "", onclick:() => { S.baiMode = "paste"; render(); }}, "Dán chữ")),
-    S.baiMode === "img" ? h("div", {class:"stack"},
+    S.baiMode === "docs" ? h("div", {class:"stack"},
+      h("div", {}, h("label", {class:"lbl", for:"doc-url", text:"Link Google Docs bài làm"}),
+        h("div", {class:"row", style:"flex-wrap:nowrap"},
+          h("input", {class:"inp", id:"doc-url", type:"url", inputmode:"url", autocomplete:"off", placeholder:"https://docs.google.com/document/d/…", value:S.docUrl,
+            oninput:e => { S.docUrl = e.target.value; }, onkeydown:e => { if (e.key === "Enter" && !S.busy){ e.preventDefault(); importDoc(); } }}),
+          h("button", {class:"btn", style:"flex:none", disabled:!!S.busy, onclick:importDoc}, "Lấy bài"))),
+      h("p", {class:"note"}, h("b", {text:"Docs cần chia sẻ “Bất kỳ ai có đường liên kết” (Người xem). "}),
+        "Trang lấy đúng từng chữ trong bảng Tên | Bài, bỏ bình luận của giáo viên. Ảnh ở đầu Docs (đề bài) tự đưa vào ô Đề bài nếu ô đó đang trống."),
+      editsSwitch("Mặc định lấy bài gốc: giữ chữ bị gạch ngang, bỏ chữ màu chèn thêm.")
+    ) : S.baiMode === "img" ? h("div", {class:"stack"},
       dropZone("bai"),
       h("div", {}, h("label", {class:"lbl", for:"name-hint", text:"Tên học sinh (không bắt buộc)"}),
         h("input", {class:"inp", id:"name-hint", placeholder:"Bỏ trống để AI tự đọc tên trong ảnh", value:S.nameHint, oninput:e => { S.nameHint = e.target.value; }})),
-      h("label", {class:"switch"}, h("input", {type:"checkbox", id:"with-edits", checked:S.withEdits, onchange:e => { S.withEdits = e.target.checked; }}),
-        h("span", {}, h("b", {text:"Đọc cả phần đã sửa trên Docs"}), h("br"), h("span", {class:"muted", text:"Mặc định AI lấy bài gốc: giữ chữ bị gạch ngang, bỏ chữ màu chèn thêm."})))
+      editsSwitch("Mặc định AI lấy bài gốc: giữ chữ bị gạch ngang, bỏ chữ màu chèn thêm.")
     ) : h("div", {class:"stack"},
+      S.docInfo ? h("p", {class:"note"}, h("b", {text:S.docInfo + " "}), "Kiểm tra lại tên và bài rồi bấm “Đọc đề & bài”.") : null,
       S.pastes.map((p, i) => h("div", {class:"stu-card"},
         h("div", {class:"row"}, h("input", {class:"inp", id:"paste-name-" + i, style:"flex:1", placeholder:`Tên học sinh ${i + 1}`, value:p.name, oninput:e => { p.name = e.target.value; }}),
           S.pastes.length > 1 ? h("button", {class:"btn ghost sm", onclick:() => { S.pastes.splice(i, 1); render(); }}, "Xoá") : null),
